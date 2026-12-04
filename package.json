@@ -1,0 +1,8 @@
+{
+  "name": "riviera-crown-explorer",
+  "private": true,
+  "type": "module",
+  "scripts": {"dev":"vite --host 127.0.0.1", "build":"vite build", "preview":"vite preview"},
+  "dependencies": {"three":"0.187.0","react":"19.3.1","react-dom":"19.3.1","lucide-react":"0.487.0","gsap":"3.15.1","lenis":"1.3.30"},
+  "devDependencies":{"vite":"6.4.6","@vitejs/plugin-react":"4.7.0"}
+}
