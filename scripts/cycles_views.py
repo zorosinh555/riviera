@@ -37,11 +37,14 @@ def setup(name):
     sc.render.engine='CYCLES'
     sc.cycles.samples=48
     sc.cycles.use_denoising=True
-    sc.cycles.max_bounces=7
+    sc.cycles.max_bounces=8
+    sc.cycles.diffuse_bounces=4
+    sc.cycles.glossy_bounces=4
     sc.cycles.transparent_max_bounces=10
     sc.render.resolution_x,sc.render.resolution_y=3840,2160
     sc.render.resolution_percentage=100
     sc.view_settings.view_transform='AgX'
+    sc.view_settings.exposure=0.18
     if name=='tower':
         sc.camera=camera('Front elevation',(0,-224,49),(0,0,49))
         sc.camera.data.lens=32
@@ -55,7 +58,7 @@ def setup(name):
     env.image=bpy.data.images.load(str(ROOT/'public/media/venice-sunset.hdr'))
     env.image.pack()
     world.node_tree.links.new(env.outputs[0],background.inputs[0])
-    background.inputs[1].default_value=.72
+    background.inputs[1].default_value=.92
     # The light comes from the HDRI. Camera rays see the park outside the residence.
     parkmap=nodes.new('ShaderNodeTexEnvironment')
     from PIL import Image,ImageOps
@@ -71,7 +74,7 @@ def setup(name):
         sky.paste(ground.resize((512,342)),(i*512,682))
     path=Path(tempfile.gettempdir())/'riviera-park-sky.jpg';sky.save(path,quality=94)
     parkmap.image=bpy.data.images.load(str(path));parkmap.image.pack()
-    viewbg=nodes.new('ShaderNodeBackground');viewbg.inputs[1].default_value=1.12
+    viewbg=nodes.new('ShaderNodeBackground');viewbg.inputs[1].default_value=1.22
     world.node_tree.links.new(parkmap.outputs[0],viewbg.inputs[0])
     lightpath=nodes.new('ShaderNodeLightPath');mix=nodes.new('ShaderNodeMixShader')
     world.node_tree.links.new(lightpath.outputs['Is Camera Ray'],mix.inputs[0])
@@ -87,11 +90,11 @@ def setup(name):
         if key=='terrace': continue
         width,depth=X-x,Z-z
         center=((x+X)/2,-(z+Z)/2,2.52)
-        area(key+' ceiling bounce',center,min(115,width*depth*5.2),min(2.8,width*.7,depth*.7),(1,.86,.70))
+        area(key+' ceiling bounce',center,min(88,width*depth*3.6),min(2.2,width*.55,depth*.55),(1,.87,.72))
         if key.startswith('bed') or key in ('foyer','living','sitting5a','dining','passage'):
-            area(key+' wall wash',(x+.38,center[1],2.33),24,1.2,(1,.81,.62),(x,center[1],1.05))
-    area('Daylight from terrace',(-4.7,6.4,2.2),340,4.6,(.85,.92,1),(-5,2.2,.45))
-    area('Daylight from east',(13.9,-1.5,2),190,2.7,(.85,.94,1),(8,-2,.55))
+            area(key+' wall wash',(x+.38,center[1],2.33),26,1.1,(1,.82,.64),(x,center[1],1.05))
+    area('Daylight from terrace',(-4.7,6.4,2.2),440,4.6,(.88,.94,1),(-5,2.2,.45))
+    area('Daylight from east',(13.9,-1.5,2),250,2.7,(.88,.95,1),(8,-2,.55))
 
 def gpu():
     prefs=bpy.context.preferences.addons['cycles'].preferences
@@ -111,15 +114,15 @@ def panoramas():
     import tempfile
     scene=bpy.context.scene
     gpu()
-    scene.cycles.samples=12
+    scene.cycles.samples=48
     scene.cycles.denoiser="OPTIX" if scene.cycles.device=="GPU" else "OPENIMAGEDENOISE"
     scene.cycles.denoising_use_gpu=True
     scene.render.use_simplify=True
-    scene.cycles.texture_limit_render="2048"
-    scene.cycles.adaptive_threshold=.095
+    scene.cycles.texture_limit_render="4096"
+    scene.cycles.adaptive_threshold=.032
     scene.render.resolution_x,scene.render.resolution_y=4096,2048
     scene.render.image_settings.file_format='JPEG'
-    scene.render.image_settings.quality=94
+    scene.render.image_settings.quality=96
     scene.render.use_persistent_data=True
     out=ROOT/'public/media/cycles'
     out.mkdir(exist_ok=True)
@@ -132,7 +135,7 @@ def panoramas():
         aim(scamera,scamera.location+Vector((0,1,0)))
         scene.render.filepath=str(temp)
         bpy.ops.render.render(write_still=True)
-        with Image.open(temp) as im: im.save(out/(key+'.webp'),quality=90,method=4)
+        with Image.open(temp) as im: im.save(out/(key+'.webp'),quality=93,method=4)
         print("Panorama ready",key,flush=True)
     from marble_probes import build_probes
     build_probes()
@@ -155,7 +158,7 @@ def tower_windows():
     tex=nodes.new('ShaderNodeTexImage');tex.image=bpy.data.images.load(str(path));tex.image.pack()
     mat.node_tree.links.new(tex.outputs[0],shader.inputs['Base Color'])
     mat.node_tree.links.new(tex.outputs[0],shader.inputs['Emission Color'])
-    shader.inputs['Emission Strength'].default_value=.24
+    shader.inputs['Emission Strength'].default_value=.52
     vertices=[];faces=[];coords=[]
     for floor in range(33):
         if floor==17: continue

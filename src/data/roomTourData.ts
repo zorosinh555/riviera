@@ -23,7 +23,7 @@ export const TOUR_ROOMS: TourRoom[] = [
     name: 'Private Lift Foyer',
     category: 'Arrival',
     image: '/assets/rooms/18_Foyer.png',
-    description: 'Biometric elevator arrival opening into warm Botticino marble, backlit walnut console, and brass mirror.',
+    description: 'Dark marble lift foyer with a planted round table at its centre.',
     hotspots: [
       { targetRoomId: 'living', label: 'Enter Living Salon', xPercent: 60, yPercent: 52 },
       { targetRoomId: 'kitchen', label: 'Service Entry to Kitchen', xPercent: 90, yPercent: 58 },
@@ -46,10 +46,10 @@ export const TOUR_ROOMS: TourRoom[] = [
   {
     id: 'dining',
     code: 'ROOM 6',
-    name: 'Dining & Common Area',
+    name: 'Common Area 6',
     category: 'Social',
     image: '/assets/rooms/08_Room_6_Dining_Common_Area.png',
-    description: 'Eight-seater dining gallery framed by travertine walls and direct flow to the terrace and kitchen.',
+    description: 'Open common area beside the kitchen and central passage.',
     hotspots: [
       { targetRoomId: 'terrace', label: 'Open Sky Terrace', xPercent: 26, yPercent: 46 },
       { targetRoomId: 'kitchen', label: 'Enter Main Kitchen', xPercent: 74, yPercent: 56 },

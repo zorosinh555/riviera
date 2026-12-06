@@ -8,6 +8,7 @@ import { Reflector } from 'three/addons/objects/Reflector.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -16,12 +17,11 @@ import { makeLandscape } from './tourLandscape';
 import { TOTAL_FLOORS } from '../data/buildingData';
 
 export type SpatialMode = 'tower' | 'plan' | 'walk' | 'roof';
-export type SelectionFlight = {kind:'floor';floor:number} | {kind:'room';id:string};
 export interface SpatialViewerProps {
-  flight: SelectionFlight | null;
-  onArrive: (flight:SelectionFlight)=>void;
   mode: SpatialMode;
   floor: number;
+  floorDive?: { floor: number; key: number } | null;
+  roomDive?: { id: string; key: number } | null;
   roomEntry: {id:string};
   initialRoom: string;
   onWalkIntoRoom: (id:string)=>void;
@@ -56,7 +56,7 @@ function releaseTree(root: THREE.Object3D) {
   textures.forEach(t => t.dispose());
 }
 
-// The distant treeline is sampled from the supplied exterior rendering.
+// Luminous golden-hour sky dome blended smoothly into distant atmospheric horizon.
 function makeBackdrop(onLoad: () => void) {
   const horizon = new THREE.TextureLoader().load('/media/park-horizon.jpg', onLoad);
   horizon.wrapS = THREE.MirroredRepeatWrapping;
@@ -70,29 +70,44 @@ function makeBackdrop(onLoad: () => void) {
       void main() {
         vec3 d=normalize(direction);
         float u=atan(d.x,d.z)/6.2831853+.5;
-        float v=clamp((d.y+0.16+elevation)*2.35,0.,1.);
-        vec3 photo=texture2D(horizon,vec2(u*8.,v)).rgb;
-        vec3 sky=mix(vec3(.60,.77,.96),vec3(.16,.39,.68),smoothstep(.12,.9,d.y));
-        vec3 color=mix(photo,sky,smoothstep(.83,1.,v));
+        float v=clamp((d.y+0.09+elevation)*3.1,0.,1.);
+        vec3 photo=texture2D(horizon,vec2(u*6.,v)).rgb;
+        vec3 zenith=vec3(.09,.30,.68);
+        vec3 midSky=vec3(.40,.66,.93);
+        vec3 horSky=vec3(.88,.90,.92);
+        vec3 sky=mix(horSky,midSky,smoothstep(-.02,.20,d.y));
+        sky=mix(sky,zenith,smoothstep(.16,.80,d.y));
+        vec3 sunDir=normalize(vec3(-.82,.14,-.36));
+        float sunDot=max(dot(d,sunDir),0.);
+        sky+=vec3(1.,.73,.38)*pow(sunDot,4.5)*.48;
+        sky+=vec3(1.,.90,.72)*pow(sunDot,32.)*.78;
+        float treeMask=smoothstep(-.04,.01,d.y+elevation)*(1.-smoothstep(.02,.08,d.y+elevation));
+        vec3 color=mix(sky,mix(sky,photo,.55),treeMask);
         gl_FragColor=vec4(color,1.);
         #include <colorspace_fragment>
       }`,
   });
-  const dome = new THREE.Mesh(new THREE.SphereGeometry(650, 48, 24), material);
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(720, 48, 24), material);
   dome.renderOrder = -10;
   return { dome, material, horizon };
 }
 
 export function SpatialViewer(props: SpatialViewerProps) {
   const mount = useRef<HTMLDivElement>(null);
+  const veil = useRef<HTMLDivElement>(null);
   const live = useRef(props);
   live.current = props;
   const synchronize = useRef<() => void>(() => {});
   const [failure, setFailure] = useState('');
+  const [roomHint, setRoomHint] = useState('');
   const [retry, setRetry] = useState(0);
 
   useEffect(() => {
     const host = mount.current!;
+    const setVeil = (alpha: number) => {
+      if (veil.current) veil.current.style.opacity = String(THREE.MathUtils.clamp(alpha, 0, 1));
+    };
+    const showHint = (label: string) => setRoomHint(prev => (prev === label ? prev : label));
     let disposed = false;
     function fail(message: string) {
       if (disposed) return;
@@ -108,10 +123,11 @@ export function SpatialViewer(props: SpatialViewerProps) {
     }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, window.innerWidth < 800 ? 1.4 : 1.7));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
+    renderer.toneMappingExposure = 1.08;
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFShadowMap;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.shadowMap.autoUpdate = false;
+    const maxAnisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     const canvas = renderer.domElement;
     Object.assign(canvas.style, { display: 'block', width: '100%', height: '100%', touchAction: 'none', cursor: 'grab', opacity: '0' });
     canvas.tabIndex = 0;
@@ -122,26 +138,30 @@ export function SpatialViewer(props: SpatialViewerProps) {
     const scene = new THREE.Scene();
     let interiorFX: EffectComposer | undefined;
     let occlusion: SSAOPass | undefined;
+    let bloom: UnrealBloomPass | undefined;
     function setupInteriorLighting() {
       if (interiorFX) return;
       interiorFX = new EffectComposer(renderer);
       interiorFX.setPixelRatio(Math.min(window.devicePixelRatio,1.35));
       interiorFX.addPass(new RenderPass(scene,camera));
       occlusion = new SSAOPass(scene,camera,host.clientWidth,host.clientHeight,16);
-      occlusion.kernelRadius = .55;
-      occlusion.minDistance = .000013;
-      occlusion.maxDistance = .00075;
+      occlusion.kernelRadius = .52;
+      occlusion.minDistance = .000012;
+      occlusion.maxDistance = .00068;
       interiorFX.addPass(occlusion);
+      bloom = new UnrealBloomPass(new THREE.Vector2(host.clientWidth,host.clientHeight), .04, .20, 1.15);
+      interiorFX.addPass(bloom);
       interiorFX.addPass(new OutputPass());
       interiorFX.setSize(host.clientWidth,host.clientHeight);
       occlusion.setSize(Math.max(1,Math.round(host.clientWidth*.65)),Math.max(1,Math.round(host.clientHeight*.65)));
     }
-    const ambient = new THREE.HemisphereLight(0xfff5e0, 0x8f8373, 1.5);
-    const sun = new THREE.DirectionalLight(0xffe1b0, 2.55);
+    const ambient = new THREE.HemisphereLight(0x9bc4f4, 0x7b664d, 0.82);
+    const sun = new THREE.DirectionalLight(0xffdca8, 3.85);
     sun.castShadow = true;
-    sun.shadow.mapSize.set(2048, 2048);
-    sun.shadow.bias = -.0003;
-    sun.shadow.normalBias = .024;
+    const shadowSize = Math.min(4096, renderer.capabilities.maxTextureSize);
+    sun.shadow.mapSize.set(shadowSize, shadowSize);
+    sun.shadow.bias = -.00055;
+    sun.shadow.normalBias = .032;
     scene.add(ambient, sun, sun.target);
     const studio = new RoomEnvironment();
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -150,7 +170,7 @@ export function SpatialViewer(props: SpatialViewerProps) {
     scene.environmentIntensity = .44;
     studio.dispose();
     let daylight: THREE.WebGLRenderTarget | undefined;
-    new HDRLoader().load('/media/venice-sunset.hdr', hdr => {
+    new HDRLoader().load('/media/exterior-sky.hdr', hdr => {
       if (!disposed) {
         hdr.mapping = THREE.EquirectangularReflectionMapping;
         daylight = pmrem.fromEquirectangular(hdr);
@@ -159,8 +179,8 @@ export function SpatialViewer(props: SpatialViewerProps) {
       }
       hdr.dispose();
     });
-    const roomLights = [0,1,2,3].map(() => {
-      const light = new THREE.PointLight(0xffe7ce, 9, 6, 2);
+    const roomLights = [0,1,2,3,4,5].map(() => {
+      const light = new THREE.PointLight(0xfff1de, 1.0, 9.0, 1.0);
       scene.add(light);
       return light;
     });
@@ -194,9 +214,10 @@ export function SpatialViewer(props: SpatialViewerProps) {
     ground.receiveShadow = true;
     scene.add(ground);
     let landscape: THREE.Group | undefined;
-    const band = new THREE.Mesh(new THREE.BoxGeometry(68.8, 2.55, 44.8), new THREE.MeshBasicMaterial({
+    const bandMat = new THREE.MeshBasicMaterial({
       color: 0xffcb76, transparent: true, opacity: .22, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1,
-    }));
+    });
+    const band = new THREE.Mesh(new THREE.BoxGeometry(68.8, 2.55, 44.8), bandMat);
     const outline = new THREE.LineSegments(new THREE.EdgesGeometry(band.geometry), new THREE.LineBasicMaterial({color: 0xffdf9e}));
     band.add(outline);
     scene.add(band);
@@ -204,12 +225,17 @@ export function SpatialViewer(props: SpatialViewerProps) {
     const tower = new THREE.Group();
     const apartment = new THREE.Group();
     scene.add(tower, apartment);
-    const foyerMirror = new Reflector(new THREE.CircleGeometry(.446,80), {
-      color: 0xe9e3da, textureWidth: 512, textureHeight: 512, clipBias: .003,
-    });
-    foyerMirror.rotation.y = Math.PI;
-    foyerMirror.position.set((267-540)/32,1.68,(575-305)/32);
-    apartment.add(foyerMirror);
+    const roomHiFillMat = new THREE.MeshBasicMaterial({ color: 0xffe0a3, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide });
+    const roomHiEdgeMat = new THREE.LineBasicMaterial({ color: 0xf4cc78, transparent: true, opacity: 0 });
+    const roomHiFill = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), roomHiFillMat);
+    roomHiFill.rotation.x = -Math.PI / 2;
+    const roomHiEdges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, .05, 1)), roomHiEdgeMat);
+    const roomHi = new THREE.Group();
+    roomHi.add(roomHiFill, roomHiEdges);
+    roomHi.position.y = .04;
+    roomHi.visible = false;
+    apartment.add(roomHi);
+    const planBgColor = new THREE.Color(0xd3cec3);
     let layout: Layout | undefined;
     let ids: string[] = [];
     let fixtures: THREE.Vector3[] = [];
@@ -217,16 +243,32 @@ export function SpatialViewer(props: SpatialViewerProps) {
     const requests = new Map<string, Promise<void>>();
     const ceilings: THREE.Object3D[] = [];
     const roomOrder = TOUR_ROOMS.map(room => room.id);
+    const roomNameById = Object.fromEntries(TOUR_ROOMS.map(r => [r.id, r.name]));
     const abort = new AbortController();
     let mode: SpatialMode | undefined;
     let loaded = false;
     let revision = 0;
     let hovered: number | null = null;
+    let hoveredPlanRoom: string | null = null;
     let selectedFloor = live.current.floor;
+    let planFloor = live.current.floor;
     let lastRoom: string | undefined;
     let handledEntry=live.current.roomEntry;
     let goal: Orbit = { angle: .16, pitch: .14, radius: 190, height: 60 };
     let orbit = { ...goal };
+    type DiveState = { floor: number; start: number; duration: number; from: Orbit; to: Orbit; preloaded: boolean };
+    type CutawayState = { start: number; duration: number; from: Orbit; to: Orbit; fromY: number; fromScale: number; bgFrom: THREE.Color; fadeOutVeil: boolean };
+    type LevelSwitchState = { floor: number; dir: number; start: number; outDur: number; inDur: number; phase: 'out' | 'in'; fromOrbit: Orbit; toOrbit: Orbit };
+    type RoomDiveState = { id: string; start: number; duration: number; fromPos: THREE.Vector3; fromTarget: THREE.Vector3; toPos: THREE.Vector3; toTarget: THREE.Vector3 };
+    let dive: DiveState | null = null;
+    let cutaway: CutawayState | null = null;
+    let levelSwitch: LevelSwitchState | null = null;
+    let roomDive: RoomDiveState | null = null;
+    let handledDiveKey = 0;
+    let handledRoomDiveKey = 0;
+    let seamlessPlanHandoff = false;
+    let seamlessWalkHandoff = false;
+    let hiRect = { x: 0, z: 0, w: 2, d: 2, opacity: 0, ready: false };
     const held = new Set<string>();
     const velocity = new THREE.Vector2();
     const desired = new THREE.Vector2();
@@ -250,8 +292,69 @@ export function SpatialViewer(props: SpatialViewerProps) {
         if (disposed) { releaseTree(gltf.scene); return; }
         gltf.scene.traverse(node => {
           if (/ceiling/i.test(node.name)) ceilings.push(node);
-          if ((node as THREE.Mesh).isMesh) {
-            node.castShadow = node.receiveShadow = true;
+          const meshNode = node as THREE.Mesh;
+          if (meshNode.isMesh) {
+            meshNode.castShadow = meshNode.receiveShadow = true;
+            for (const mat of [meshNode.material].flat()) {
+              if (!mat) continue;
+              for (const val of Object.values(mat)) {
+                if (val instanceof THREE.Texture) val.anisotropy = maxAnisotropy;
+              }
+              const std = mat as THREE.MeshPhysicalMaterial;
+              if (!std.isMeshStandardMaterial) continue;
+              const nm = mat.name || '';
+              if (meshNode.name.includes(' - ')) std.side = THREE.DoubleSide;
+              if (/Ceiling cove light|Soft light/i.test(nm)) {
+                std.emissiveIntensity = Math.min(std.emissiveIntensity ?? 1.0, 1.05);
+              } else if (/Polished marble|Foyer marble|Bath marble/i.test(nm)) {
+                std.envMapIntensity = 0.42;
+                std.clearcoat = Math.min(std.clearcoat ?? 0.16, 0.16);
+                std.clearcoatRoughness = Math.max(std.clearcoatRoughness ?? 0.12, 0.12);
+                std.normalScale?.set(0.75, 0.75);
+              } else if (/Smoked marble|Travertine/i.test(nm)) {
+                std.envMapIntensity = 0.72;
+                std.normalScale?.set(0.8, 0.8);
+              } else if (/Walnut|Oak|Terrace deck/i.test(nm)) {
+                std.envMapIntensity = 0.82;
+                std.normalScale?.set(0.85, 0.85);
+              } else if (/linen|velvet|textile|rug/i.test(nm)) {
+                std.envMapIntensity = 0.65;
+                std.roughness = Math.max(std.roughness, 0.88);
+                std.side = THREE.DoubleSide;
+                if (/Ivory linen/i.test(nm)) {
+                  std.emissive.setHex(0x28231c);
+                  std.emissiveIntensity = 0.08;
+                }
+              } else if (/Brushed steel|Brass|Fluted bronze|PH_Bronze/i.test(nm)) {
+                std.envMapIntensity = 1.60;
+              } else if (/Glass|Balustrade/i.test(nm)) {
+                std.envMapIntensity = 2.15;
+                std.roughness = Math.min(std.roughness, 0.04);
+                std.clearcoat = Math.max(std.clearcoat ?? 0, 0.88);
+                std.clearcoatRoughness = 0.025;
+              } else if (/PH_Limestone_Pier|PH_Cream_Spine/i.test(nm)) {
+                std.envMapIntensity = 0.56;
+                std.normalScale?.set(1.25, 1.25);
+                if (/Limestone/i.test(nm)) std.color.setHex(0xe8d0b5);
+              } else if (/PH_Timber_Soffit/i.test(nm)) {
+                std.envMapIntensity = 1.05;
+                std.emissive.setHex(0x45220a);
+                std.emissiveIntensity = 0.14;
+              } else if (/PH_Charcoal_Cladding/i.test(nm)) {
+                std.envMapIntensity = 0.85;
+                std.normalScale?.set(1.15, 1.15);
+              } else if (/PH_Car_White/i.test(nm)) {
+                std.color.setHex(0xffffff);
+                std.roughness = 0.08;
+                std.clearcoat = 1.0;
+                std.envMapIntensity = 1.65;
+              } else if (/PH_Car_Silver/i.test(nm)) {
+                std.roughness = 0.12;
+                std.metalness = 0.88;
+                std.clearcoat = 1.0;
+                std.envMapIntensity = 1.85;
+              }
+            }
           }
         });
         (exterior ? tower : apartment).add(gltf.scene);
@@ -296,10 +399,97 @@ export function SpatialViewer(props: SpatialViewerProps) {
     function resetOrbit() {
       const aspect = camera.aspect;
       const narrow = Math.max(1, 1 / aspect);
-      if (mode === 'plan') goal = {angle: -.12, pitch: .91, radius: Math.max(39, 29 * narrow), height: .4};
+      if (mode === 'plan') goal = {angle: .02, pitch: .72, radius: Math.max(29, 38 / aspect), height: .4};
       else if (mode === 'roof') goal = {angle: .52, pitch: .55, radius: Math.max(88, 66 * narrow), height: 106};
-      else goal = {angle: 0, pitch: .008, radius: Math.max(210, 134 * narrow), height: 52};
+      else goal = {angle: 0, pitch: .012, radius: Math.max(224, 142 * narrow), height: 50};
       orbit = {...goal};
+    }
+
+    function startPlanReveal(bgFrom = 0xbec0ba, fromAngle = -.06, fromPitch = .36, fadeOutVeil = false) {
+      if (reduced) { setVeil(0); return; }
+      const aspect = camera.aspect;
+      const from = { angle: fromAngle, pitch: fromPitch, radius: Math.max(22, 27 / aspect), height: -.25 };
+      const to = { angle: .02, pitch: .72, radius: Math.max(29, 38 / aspect), height: .4 };
+      cutaway = { start: performance.now(), duration: 1050, from, to, fromY: -1.35, fromScale: .91, bgFrom: new THREE.Color(bgFrom), fadeOutVeil };
+      orbit = { ...from };
+      goal = { ...to };
+      apartment.position.set(0, -1.35, 0);
+      apartment.scale.setScalar(.91);
+      scene.background = cutaway.bgFrom.clone();
+      dirty = true;
+    }
+
+    function startDive(n: number) {
+      if (reduced) { live.current.onFloorSelect(n); return; }
+      const floorY = (n - 1) * 3.05 + 6.32;
+      const startAngle = Math.atan2(Math.sin(orbit.angle), Math.cos(orbit.angle));
+      const toRadius = Math.max(38, 46 / Math.min(camera.aspect, 1.35));
+      hovered = n;
+      selectedFloor = n;
+      planFloor = n;
+      bandMat.opacity = .26;
+      dive = {
+        floor: n,
+        start: performance.now(),
+        duration: 780,
+        from: { ...orbit, angle: startAngle },
+        to: { angle: 0, pitch: .16, radius: toRadius, height: floorY },
+        preloaded: false,
+      };
+      loadModel(false).then(async () => {
+        if (!disposed && !apartment.visible && (mode === 'tower' || mode === 'roof')) {
+          apartment.visible = true;
+          try { await renderer.compileAsync(apartment, camera, scene); } catch {}
+          if (mode === 'tower' || mode === 'roof') apartment.visible = false;
+        }
+        if (dive) dive.preloaded = true;
+        wake();
+      }).catch(() => { if (dive) dive.preloaded = true; wake(); });
+      dirty = true;
+    }
+
+    function startLevelSwitch(n: number) {
+      if (reduced) { planFloor = n; return; }
+      const dir = n >= planFloor ? 1 : -1;
+      planFloor = n;
+      const curAngle = Math.atan2(Math.sin(orbit.angle), Math.cos(orbit.angle));
+      const aspect = camera.aspect;
+      levelSwitch = {
+        floor: n,
+        dir,
+        start: performance.now(),
+        outDur: 260,
+        inDur: 920,
+        phase: 'out',
+        fromOrbit: { ...orbit, angle: curAngle },
+        toOrbit: { angle: curAngle * .35, pitch: .72, radius: Math.max(29, 38 / aspect), height: .4 },
+      };
+      cutaway = null;
+      dirty = true;
+    }
+
+    function startRoomDive(id: string) {
+      if (!layout || !layout.rooms[id] || roomDive || dive) return;
+      if (reduced) { live.current.onRoomSelect(id); return; }
+      const r = layout.rooms[id];
+      hoveredPlanRoom = null;
+      showHint('');
+      roomHi.visible = false;
+      cutaway = null;
+      levelSwitch = null;
+      apartment.position.set(0, 0, 0);
+      apartment.scale.setScalar(1);
+      scene.background = planBgColor.clone();
+      roomDive = {
+        id,
+        start: performance.now(),
+        duration: 840,
+        fromPos: camera.position.clone(),
+        fromTarget: lookAt.clone(),
+        toPos: new THREE.Vector3(...r.position),
+        toTarget: new THREE.Vector3(...r.target),
+      };
+      dirty = true;
     }
 
     function assignRoom(index: number) {
@@ -316,77 +506,6 @@ export function SpatialViewer(props: SpatialViewerProps) {
       dirty=true;
     }
 
-    type Flight = {
-      selection: SelectionFlight; began: number; duration: number; ready: boolean; delivered: boolean;
-      start: THREE.Vector3; above: THREE.Vector3; end: THREE.Vector3;
-      rotation: THREE.Quaternion; overhead: THREE.Quaternion; final: THREE.Quaternion; fov:number;
-    };
-    let flying: Flight | undefined;
-    let reveal: HTMLCanvasElement | undefined;
-    const pose=new THREE.PerspectiveCamera();
-    function beginFlight(selection:SelectionFlight) {
-      if(!loaded || flying?.selection===selection) return;
-      if(selection.kind==='floor' && mode!=='tower' || selection.kind==='room' && mode!=='plan') return;
-      const start=camera.position.clone(), end=new THREE.Vector3(), aim=new THREE.Vector3();
-      const above=start.clone();
-      const overhead=camera.quaternion.clone();
-      if(selection.kind==='floor'){
-        const y=(selection.floor-1)*3.05+6.32;
-        const x=Math.sin(orbit.angle), z=Math.cos(orbit.angle);
-        const edge=Math.min(34/Math.max(.001,Math.abs(x)),22/Math.max(.001,Math.abs(z)));
-        const radius=edge+Math.min(54,Math.max(31,27/camera.aspect));
-        end.set(x*radius,y+2.4,z*radius);
-        aim.set(x*edge,y,z*edge);
-      } else {
-        const room=layout?.rooms[selection.id];
-        if(!room) return;
-        end.fromArray(room.position);aim.fromArray(room.target);
-        const back=end.clone().sub(aim);back.y=0;back.normalize();
-        above.copy(end).addScaledVector(back,1.6);above.y=6.4;
-        pose.position.copy(above);pose.lookAt(end);overhead.copy(pose.quaternion);
-      }
-      pose.position.copy(end);pose.lookAt(aim);
-      const trip:Flight={selection,began:performance.now(),duration:reduced?0:selection.kind==='floor'?1450:1750,
-        ready:selection.kind==='room',delivered:false,start,above,end,rotation:camera.quaternion.clone(),overhead,
-        final:pose.quaternion.clone(),fov:camera.fov};
-      flying=trip;dirty=true;
-      if(selection.kind==='floor') loadModel(false).then(()=>{
-        if(!disposed && flying===trip){trip.ready=true;dirty=true;}
-      }).catch(()=>{if(!disposed && flying===trip) fail('The floor plan could not be loaded.');});
-    }
-    function animateFlight(trip:Flight,time:number){
-      const t=trip.duration ? limit((time-trip.began)/trip.duration,0,1) : 1;
-      const ease=(n:number)=>n*n*(3-2*n);
-      if(trip.selection.kind==='floor'){
-        const k=ease(t);
-        camera.position.lerpVectors(trip.start,trip.end,k);
-        camera.quaternion.slerpQuaternions(trip.rotation,trip.final,k);
-      } else {
-        // Close in on the room from above, then tip into its eye-level view.
-        const k=ease(t), u=1-k;
-        camera.position.copy(trip.start).multiplyScalar(u*u*u)
-          .addScaledVector(trip.above,3*u*u*k+3*u*k*k).addScaledVector(trip.end,k*k*k);
-        camera.quaternion.slerpQuaternions(trip.rotation,trip.overhead,THREE.MathUtils.smoothstep(t,0,.62))
-          .slerp(trip.final,THREE.MathUtils.smoothstep(t,.39,1));
-        camera.fov=THREE.MathUtils.lerp(trip.fov,64,k);
-        camera.updateProjectionMatrix();
-      }
-      dirty=t<1 || !trip.ready;
-      return t===1 && trip.ready && !trip.delivered;
-    }
-    function handoff(trip:Flight){
-      trip.delivered=true;
-      if(!reduced){
-        reveal?.remove();
-        const plate=document.createElement('canvas');
-        plate.width=canvas.width;plate.height=canvas.height;
-        plate.getContext('2d')?.drawImage(canvas,0,0);
-        Object.assign(plate.style,{position:'absolute',inset:'0',width:'100%',height:'100%',pointerEvents:'none'});
-        host.appendChild(plate);reveal=plate;
-      }
-      live.current.onArrive(trip.selection);
-    }
-
     function sync() {
       const next=live.current;
       selectedFloor=next.floor;
@@ -394,34 +513,59 @@ export function SpatialViewer(props: SpatialViewerProps) {
         stopWalking();
         if(document.pointerLockElement===canvas) document.exitPointerLock();
       }
-      const arrival=flying?.delivered && (flying.selection.kind==='floor' ? next.mode==='plan' : next.mode==='walk');
-      if(flying && flying.selection!==next.flight && !arrival){
-        flying=undefined;
-        camera.fov=mode==='walk'?64:mode==='tower'?35:42;camera.updateProjectionMatrix();
-      }
       if (mode === next.mode) {
-        if(next.flight && !next.paused) beginFlight(next.flight);
         if (loaded && mode==='walk' && handledEntry!==next.roomEntry) {
           handledEntry=next.roomEntry;
           assignRoom(ids.indexOf(next.roomEntry.id));
         }
+        if (loaded && next.floorDive && next.floorDive.key !== handledDiveKey) {
+          handledDiveKey = next.floorDive.key;
+          if (mode === 'tower' || mode === 'roof') startDive(next.floorDive.floor);
+          else if (mode === 'plan') startLevelSwitch(next.floorDive.floor);
+        }
+        if (loaded && mode === 'plan' && next.roomDive && next.roomDive.key !== handledRoomDiveKey) {
+          handledRoomDiveKey = next.roomDive.key;
+          startRoomDive(next.roomDive.id);
+        }
         dirty = true;
         return;
       }
-      flying=undefined;
       mode = next.mode;
       const turn = ++revision;
+      const isPlanHandoff = seamlessPlanHandoff && mode === 'plan';
+      const isWalkHandoff = seamlessWalkHandoff && mode === 'walk';
+      seamlessPlanHandoff = false;
+      seamlessWalkHandoff = false;
       loaded = false;
+      dive = null;
+      cutaway = null;
+      levelSwitch = null;
+      roomDive = null;
+      hoveredPlanRoom = null;
+      hiRect.opacity = 0;
+      roomHi.visible = false;
+      showHint('');
+      band.scale.setScalar(1);
+      bandMat.opacity = .22;
+      apartment.position.set(0, 0, 0);
+      apartment.scale.setScalar(1);
       setFailure('');
-      canvas.style.opacity = '0';
+      if (!isPlanHandoff && !isWalkHandoff) {
+        setVeil(0);
+        canvas.style.opacity = '0';
+      }
       hovered = null;
       const exterior = mode === 'tower' || mode === 'roof';
       scene.environment = exterior && daylight ? daylight.texture : mode==='walk' && interiorProbe ? interiorProbe.texture : env.texture;
       if(mode==='walk') loadInteriorProbe();
-      scene.environmentIntensity = exterior ? .88 : 1.05;
+      scene.environmentIntensity = exterior ? 0.92 : mode === 'walk' ? 0.68 : 0.78;
       roomLights.forEach(light => { light.visible = mode === 'walk'; });
-      ambient.intensity = exterior ? 1.05 : .78;
-      renderer.toneMappingExposure = exterior ? 1.08 : .97;
+      ambient.color.setHex(exterior ? 0x7cb0ec : 0xfffcf6);
+      ambient.groundColor.setHex(exterior ? 0x4b3f30 : 0xf2ebe0);
+      ambient.intensity = exterior ? 0.58 : mode === 'walk' ? 1.05 : 0.72;
+      sun.color.setHex(exterior ? 0xffcfa0 : 0xffe8c8);
+      sun.intensity = exterior ? 3.55 : mode === 'walk' ? 1.55 : 2.15;
+      renderer.toneMappingExposure = mode === 'plan' ? .82 : exterior ? .98 : .92;
       tower.visible = exterior;
       if(exterior && !landscape) {
         landscape=makeLandscape(wake);
@@ -429,25 +573,28 @@ export function SpatialViewer(props: SpatialViewerProps) {
       }
       if(landscape) landscape.visible=exterior;
       apartment.visible = !exterior;
-      foyerMirror.visible = mode === 'walk';
       ground.visible = mode === 'plan';
       sky.dome.visible = mode !== 'plan';
       ground.material.color.set(mode === 'plan' ? 0xbcb5a6 : 0x4b5c3b);
       ground.position.y = mode === 'plan' ? -.48 : -.3;
-      scene.background = mode === 'plan' ? new THREE.Color(0xd3cec3) : null;
-      scene.fog = exterior ? new THREE.FogExp2(0xcedad4, .00135) : null;
-      const distance = exterior ? 140 : 24;
-      sun.target.position.set(0, exterior ? 52 : 0, 0);
-      sun.position.copy(sun.target.position).add(new THREE.Vector3(-distance, distance * 1.45, distance * .82));
-      Object.assign(sun.shadow.camera, { left: -distance, right: distance, top: distance, bottom: -distance, far: distance * 4.5, near: .3 });
+      scene.background = mode === 'plan' ? planBgColor.clone() : null;
+      scene.fog = exterior ? new THREE.Fog(0xdbe5ef, 360, 860) : null;
+      const distance = exterior ? 84 : 24;
+      sun.target.position.set(0, exterior ? 48 : 0, 0);
+      if (exterior) {
+        sun.position.set(-205, 96, 68);
+        Object.assign(sun.shadow.camera, { left: -distance, right: distance, top: distance, bottom: -distance, far: 480, near: 20 });
+      } else {
+        sun.position.copy(sun.target.position).add(new THREE.Vector3(-distance, distance * 1.45, distance * .82));
+        Object.assign(sun.shadow.camera, { left: -distance, right: distance, top: distance, bottom: -distance, far: distance * 4.5, near: .3 });
+      }
       sun.shadow.camera.updateProjectionMatrix();
       camera.fov = mode === 'walk' ? 64 : mode === 'tower' ? 35 : 42;
       camera.updateProjectionMatrix();
       if (mode === 'walk') setupInteriorLighting();
-      resetOrbit();
-      if(arrival && mode==='plan' && !reduced){
-        orbit={...goal,pitch:.38,radius:goal.radius*.84};
-      }
+      if (isPlanHandoff) startPlanReveal(0x9ca7b1, 0, .24, true);
+      else if (mode === 'plan') startPlanReveal(0xc7c3ba, -.08, .42, false);
+      else resetOrbit();
 
       loadModel(exterior).then(() => {
         if (disposed || turn !== revision) return;
@@ -461,22 +608,30 @@ export function SpatialViewer(props: SpatialViewerProps) {
         dirty = true;
         frame(performance.now(), false);
         canvas.style.opacity = '1';
+        if (isWalkHandoff) setVeil(0);
         live.current.onReady?.();
-        if(reveal){
-          const plate=reveal;reveal=undefined;
-          const fade=plate.animate([{opacity:1},{opacity:0}],{duration:arrival && mode==='plan'?360:220,easing:'ease-out',fill:'forwards'});
-          fade.onfinish=()=>plate.remove();
+        if (next.floorDive && next.floorDive.key !== handledDiveKey && (mode === 'tower' || mode === 'roof')) {
+          handledDiveKey = next.floorDive.key;
+          startDive(next.floorDive.floor);
         }
-        if(live.current.flight) beginFlight(live.current.flight);
       }).catch(() => {
         if (turn === revision) fail('The 3D model could not be loaded.');
       });
     }
     synchronize.current = sync;
 
+    function cancelCutaway() {
+      if (!cutaway) return;
+      cutaway = null;
+      apartment.position.set(0, 0, 0);
+      apartment.scale.setScalar(1);
+      scene.background = planBgColor.clone();
+      setVeil(0);
+    }
     function advance(amount: number) {
-      if (!loaded || flying) return;
+      if (!loaded || dive || levelSwitch || roomDive) return;
       if(mode==='walk') return;
+      cancelCutaway();
       if (mode === 'tower') {
         goal.radius = limit(goal.radius * Math.exp(-amount * .00095), 72, Math.max(290, 180 / camera.aspect));
         goal.height = limit(goal.height + amount * .035, 14, 106);
@@ -504,7 +659,7 @@ export function SpatialViewer(props: SpatialViewerProps) {
       if (['ArrowDown', 'ArrowUp', 'ArrowRight', 'ArrowLeft'].includes(event.key)) {
         event.preventDefault();
         const sign = ['ArrowDown','ArrowRight'].includes(event.key) ? 1 : -1;
-        if (['ArrowRight','ArrowLeft'].includes(event.key)) { goal.angle += sign * .19; dirty = true; }
+        if (['ArrowRight','ArrowLeft'].includes(event.key)) { cancelCutaway(); goal.angle += sign * .19; dirty = true; }
         else advance(sign * 150);
       }
     }
@@ -515,29 +670,36 @@ export function SpatialViewer(props: SpatialViewerProps) {
     }
     // A simple bounding prism keeps picking constant-cost even on a dense façade.
     const facade = new THREE.Box3(new THREE.Vector3(-34.2, 4.8, -22.2), new THREE.Vector3(34.2, 105.45, 22.2));
+    const floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -.04);
     const picked = new THREE.Vector3();
     function floorAt(x: number, y: number) {
       hit(x, y);
       return picker.ray.intersectBox(facade, picked) ? clampFloor(Math.floor((picked.y - 4.8) / 3.05) + 1) : null;
     }
-    function pickRoom(x: number, y: number) {
-      if (!layout) return;
-      hit(x,y);
-      const p = picker.intersectObject(apartment, true).find(h => h.object.visible)?.point;
-      if (!p) return;
+    function planRoomAt(x: number, y: number, allowNearest: boolean) {
+      if (!layout) return null;
+      hit(x, y);
+      if (!picker.ray.intersectPlane(floorPlane, picked)) return null;
       let nearest = '', min = Infinity;
       for (const id of ids) {
         const r = layout.rooms[id], b = r.bounds;
-        if (b && p.x >= b[0] && p.z >= b[1] && p.x <= b[2] && p.z <= b[3]) { nearest = id; break; }
-        const distance = (p.x-r.position[0])**2 + (p.z-r.position[2])**2;
-        if (distance < min) { min = distance; nearest = id; }
+        if (b && picked.x >= b[0] && picked.z >= b[1] && picked.x <= b[2] && picked.z <= b[3]) return id;
+        if (allowNearest) {
+          const distance = (picked.x - r.position[0]) ** 2 + (picked.z - r.position[2]) ** 2;
+          if (distance < min) { min = distance; nearest = id; }
+        }
       }
-      if (nearest) live.current.onRoomSelect(nearest);
+      if (allowNearest && nearest && min < 64) return nearest;
+      return null;
+    }
+    function pickRoom(x: number, y: number) {
+      const id = planRoomAt(x, y, true);
+      if (id) startRoomDive(id);
     }
     const touches = new Map<number, {x: number; y: number}>();
     let originX = 0, originY = 0, dragged = false;
     function down(event: PointerEvent) {
-      if (flying || event.button !== 0) return;
+      if (event.button !== 0 || dive || levelSwitch || roomDive) return;
       canvas.focus({preventScroll:true});
       if(mode==='walk' && event.pointerType==='touch' && event.clientX-canvas.getBoundingClientRect().left<canvas.clientWidth*.46 && stickPointer===undefined) {
         stickPointer=event.pointerId;stickX=event.clientX;stickY=event.clientY;
@@ -549,16 +711,23 @@ export function SpatialViewer(props: SpatialViewerProps) {
       canvas.style.cursor = 'grabbing';
     }
     function move(event: PointerEvent) {
-      if(flying || document.pointerLockElement===canvas) return;
+      if(document.pointerLockElement===canvas || dive || levelSwitch || roomDive) return;
       const old = touches.get(event.pointerId);
       if (!old) {
         if (loaded && mode === 'tower' && event.pointerType === 'mouse') {
           hovered = floorAt(event.clientX,event.clientY);
           canvas.style.cursor = hovered ? 'pointer' : 'grab';
           dirty = true;
+        } else if (loaded && mode === 'plan' && !cutaway && event.pointerType === 'mouse') {
+          const rid = planRoomAt(event.clientX, event.clientY, false);
+          hoveredPlanRoom = rid;
+          showHint(rid ? (roomNameById[rid] || '') : '');
+          canvas.style.cursor = rid ? 'pointer' : 'grab';
+          dirty = true;
         }
         return;
       }
+      cancelCutaway();
       const dx = event.clientX-old.x, dy = event.clientY-old.y;
       const other = [...touches.entries()].find(([id]) => id !== event.pointerId)?.[1];
       if (other && mode !== 'walk') {
@@ -583,19 +752,19 @@ export function SpatialViewer(props: SpatialViewerProps) {
     function up(event: PointerEvent) {
       if(event.pointerId===stickPointer) { stickPointer=undefined; joystick.set(0,0); }
       if (!touches.delete(event.pointerId)) return;
-      if (!dragged && loaded && event.type === 'pointerup') {
+      if (!dragged && loaded && !dive && !levelSwitch && !roomDive && event.type === 'pointerup') {
         if (mode === 'tower') {
           const n = floorAt(event.clientX,event.clientY);
-          if (n) live.current.onFloorSelect(n);
+          if (n) startDive(n);
         } else if (mode === 'plan') pickRoom(event.clientX,event.clientY);
         else if(mode==='walk' && event.pointerType==='mouse' && !live.current.paused && !document.pointerLockElement) {
           canvas.requestPointerLock?.()?.catch?.(()=>{});
         }
       }
       if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-      if (!touches.size) canvas.style.cursor = 'grab';
+      if (!touches.size) canvas.style.cursor = hoveredPlanRoom || hovered ? 'pointer' : 'grab';
     }
-    function leave() { hovered = null; dirty = true; }
+    function leave() { if (!dive) hovered = null; hoveredPlanRoom = null; showHint(''); dirty = true; }
     function lost(event: Event) { event.preventDefault(); loaded = false; fail('The graphics session was interrupted.'); }
 
     function drawWalk(dt: number) {
@@ -657,12 +826,10 @@ export function SpatialViewer(props: SpatialViewerProps) {
       lastTime = time;
 
       if (!loaded || document.hidden) return;
-      if (!dirty) return;
+      if (!dirty && !dive && !cutaway && !levelSwitch && !roomDive) return;
       dirty = false;
-      const smoothing = reduced ? 1 : 1-Math.exp(-11*dt);
-      let finished=false;
-      if(flying) finished=animateFlight(flying,time);
-      else if (mode === 'walk') {
+      const smoothing = reduced ? 1 : 1-Math.exp(-(mode === 'plan' ? 7.0 : 10.5)*dt);
+      if (mode === 'walk') {
         drawWalk(dt);
         if(wallMirror?.update(dt)) dirty=true;
         tuneWalkingResolution(dt);
@@ -672,32 +839,133 @@ export function SpatialViewer(props: SpatialViewerProps) {
           const fixture=fixtures[i];
           if(!fixture) return;
           light.position.copy(fixture);
-          light.intensity=9*THREE.MathUtils.smoothstep(cutoff-fixture.distanceTo(camera.position),0,1.2);
+          light.intensity=1.0*THREE.MathUtils.smoothstep(cutoff-fixture.distanceTo(camera.position),0,1.2);
         });
-      }
-      else {
-        let residual = 0;
-        for (const k of ['angle','pitch','height','radius'] as const) {
-          const diff = goal[k]-orbit[k];
-          orbit[k] += diff*smoothing;
-          residual += Math.abs(diff);
+      } else if (roomDive && mode === 'plan') {
+        const t = limit((time - roomDive.start) / roomDive.duration, 0, 1);
+        const e = t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        camera.position.lerpVectors(roomDive.fromPos, roomDive.toPos, e);
+        lookAt.lerpVectors(roomDive.fromTarget, roomDive.toTarget, limit(e * 1.15, 0, 1));
+        camera.lookAt(lookAt);
+        setVeil(limit((t - .72) / .28, 0, 1) * .56);
+        if (t >= 1) {
+          const targetId = roomDive.id;
+          roomDive = null;
+          seamlessWalkHandoff = true;
+          live.current.onRoomSelect(targetId);
+          return;
         }
-        dirty ||= residual > .0004;
+        dirty = true;
+      } else {
+        if (dive) {
+          const t = limit((time - dive.start) / dive.duration, 0, 1);
+          const e = t * t * (2.4 - 1.4 * t);
+          orbit.angle  = goal.angle  = THREE.MathUtils.lerp(dive.from.angle,  dive.to.angle,  e);
+          orbit.pitch  = goal.pitch  = THREE.MathUtils.lerp(dive.from.pitch,  dive.to.pitch,  e);
+          orbit.radius = goal.radius = THREE.MathUtils.lerp(dive.from.radius, dive.to.radius, e);
+          orbit.height = goal.height = THREE.MathUtils.lerp(dive.from.height, dive.to.height, e);
+          bandMat.opacity = .24 + .32 * Math.sin(e * Math.PI * .68);
+          band.scale.set(1 + .018 * e, 1 + .08 * Math.sin(e * Math.PI), 1 + .018 * e);
+          setVeil(limit((t - .72) / .28, 0, 1) * .56);
+          if (t >= 1 && dive.preloaded) {
+            const n = dive.floor;
+            dive = null;
+            seamlessPlanHandoff = true;
+            live.current.onFloorSelect(n);
+            return;
+          }
+          dirty = true;
+        } else if (levelSwitch && mode === 'plan') {
+          if (levelSwitch.phase === 'out') {
+            const t = limit((time - levelSwitch.start) / levelSwitch.outDur, 0, 1);
+            const e = t * t * t;
+            apartment.position.y = -levelSwitch.dir * .85 * e;
+            apartment.scale.setScalar(1 - .06 * e);
+            orbit.radius = levelSwitch.fromOrbit.radius * (1 + .07 * e);
+            setVeil(.46 * e);
+            if (t >= 1) { levelSwitch.phase = 'in'; levelSwitch.start = time; }
+          } else {
+            const t = limit((time - levelSwitch.start) / levelSwitch.inDur, 0, 1);
+            const e = 1 - Math.pow(1 - t, 4);
+            apartment.position.y = levelSwitch.dir * 1.15 * (1 - e);
+            apartment.scale.setScalar(.92 + .08 * e);
+            orbit.angle  = goal.angle  = THREE.MathUtils.lerp(levelSwitch.fromOrbit.angle, levelSwitch.toOrbit.angle, e);
+            orbit.pitch  = goal.pitch  = THREE.MathUtils.lerp(Math.max(.36, levelSwitch.fromOrbit.pitch * .72), levelSwitch.toOrbit.pitch, e);
+            orbit.radius = goal.radius = THREE.MathUtils.lerp(levelSwitch.fromOrbit.radius * 1.07, levelSwitch.toOrbit.radius, e);
+            orbit.height = goal.height = THREE.MathUtils.lerp(levelSwitch.fromOrbit.height, levelSwitch.toOrbit.height, e);
+            setVeil(.46 * (1 - limit(t / .38, 0, 1)));
+            if (t >= 1) {
+              apartment.position.set(0, 0, 0);
+              apartment.scale.setScalar(1);
+              setVeil(0);
+              levelSwitch = null;
+            }
+          }
+          if (levelSwitch) dirty = true;
+        } else if (cutaway && mode === 'plan') {
+          const t = limit((time - cutaway.start) / cutaway.duration, 0, 1);
+          const e = 1 - Math.pow(1 - t, 4);
+          orbit.angle  = goal.angle  = THREE.MathUtils.lerp(cutaway.from.angle,  cutaway.to.angle,  e);
+          orbit.pitch  = goal.pitch  = THREE.MathUtils.lerp(cutaway.from.pitch,  cutaway.to.pitch,  e);
+          orbit.radius = goal.radius = THREE.MathUtils.lerp(cutaway.from.radius, cutaway.to.radius, e);
+          orbit.height = goal.height = THREE.MathUtils.lerp(cutaway.from.height, cutaway.to.height, e);
+          apartment.position.y = cutaway.fromY * (1 - e);
+          apartment.scale.setScalar(cutaway.fromScale + (1 - cutaway.fromScale) * e);
+          if (scene.background instanceof THREE.Color) {
+            scene.background.copy(cutaway.bgFrom).lerp(planBgColor, limit(t * 1.9, 0, 1));
+          }
+          if (cutaway.fadeOutVeil) setVeil(.56 * (1 - limit(t / .36, 0, 1)));
+          if (t >= 1) {
+            apartment.position.set(0, 0, 0);
+            apartment.scale.setScalar(1);
+            scene.background = planBgColor.clone();
+            setVeil(0);
+            cutaway = null;
+          } else {
+            dirty = true;
+          }
+        } else {
+          let residual = 0;
+          for (const k of ['angle','pitch','height','radius'] as const) {
+            const diff = goal[k]-orbit[k];
+            orbit[k] += diff*smoothing;
+            residual += Math.abs(diff);
+          }
+          dirty ||= residual > .0004;
+        }
         position.set(Math.sin(orbit.angle)*Math.cos(orbit.pitch),Math.sin(orbit.pitch),Math.cos(orbit.angle)*Math.cos(orbit.pitch)).multiplyScalar(orbit.radius);
         lookAt.set(0,orbit.height,0);
         camera.position.copy(position).add(lookAt);
         camera.lookAt(lookAt);
       }
+      const tgtB = (mode === 'plan' && !cutaway && !levelSwitch && !roomDive && hoveredPlanRoom && layout?.rooms[hoveredPlanRoom]?.bounds) || null;
+      const tgtAlpha = tgtB ? 1 : 0;
+      if (tgtB) {
+        const tx = (tgtB[0] + tgtB[2]) * .5, tz = (tgtB[1] + tgtB[3]) * .5;
+        const tw = Math.max(.4, tgtB[2] - tgtB[0]), td = Math.max(.4, tgtB[3] - tgtB[1]);
+        if (!hiRect.ready) hiRect = { x: tx, z: tz, w: tw, d: td, opacity: hiRect.opacity, ready: true };
+        else {
+          hiRect.x = THREE.MathUtils.damp(hiRect.x, tx, 15, dt);
+          hiRect.z = THREE.MathUtils.damp(hiRect.z, tz, 15, dt);
+          hiRect.w = THREE.MathUtils.damp(hiRect.w, tw, 15, dt);
+          hiRect.d = THREE.MathUtils.damp(hiRect.d, td, 15, dt);
+        }
+        if (Math.hypot(hiRect.x - tx, hiRect.z - tz) + Math.abs(hiRect.w - tw) > .01) dirty = true;
+      }
+      hiRect.opacity = THREE.MathUtils.damp(hiRect.opacity, tgtAlpha, 14, dt);
+      if (Math.abs(hiRect.opacity - tgtAlpha) > .004) dirty = true;
+      roomHi.visible = mode === 'plan' && hiRect.opacity > .005;
+      if (roomHi.visible) {
+        roomHi.position.set(hiRect.x, .045, hiRect.z);
+        roomHi.scale.set(hiRect.w, 1, hiRect.d);
+        roomHiFillMat.opacity = hiRect.opacity * .13;
+        roomHiEdgeMat.opacity = hiRect.opacity * .68;
+      }
       sky.dome.position.copy(camera.position);
       sky.material.uniforms.elevation.value = mode === 'walk' ? selectedFloor*.0027 : camera.position.y*.00065;
-      band.visible = mode === 'tower' && (flying?.selection.kind==='floor' || hovered !== null);
-      band.position.y = ((flying?.selection.kind==='floor'?flying.selection.floor:hovered ?? selectedFloor) - 1) * 3.05 + 6.32;
-      if (mode === 'walk' && interiorFX && occlusion) {
-        occlusion.ssaoMaterial.uniforms.cameraProjectionMatrix.value.copy(camera.projectionMatrix);
-        occlusion.ssaoMaterial.uniforms.cameraInverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
-        interiorFX.render();
-      } else renderer.render(scene,camera);
-      if(finished && flying) handoff(flying);
+      band.visible = (mode === 'tower' && (hovered !== null || dive !== null)) || (mode === 'roof' && dive !== null);
+      band.position.y = ((dive?.floor ?? hovered ?? selectedFloor) - 1) * 3.05 + 6.32;
+      renderer.render(scene,camera);
 
     }
 
@@ -710,6 +978,7 @@ export function SpatialViewer(props: SpatialViewerProps) {
       renderer.setSize(width,height,false);
       interiorFX?.setSize(width,height);
       occlusion?.setSize(Math.max(1,Math.round(width*.65)),Math.max(1,Math.round(height*.65)));
+      bloom?.setSize(width,height);
       if ((camera.aspect < .85) !== (oldAspect < .85)) resetOrbit();
       dirty = true;
     });
@@ -743,7 +1012,6 @@ export function SpatialViewer(props: SpatialViewerProps) {
     sync();
     return () => {
       disposed = true;
-      reveal?.remove();
       abort.abort();
       cancelAnimationFrame(raf);
       synchronize.current = () => {};
@@ -769,9 +1037,12 @@ export function SpatialViewer(props: SpatialViewerProps) {
       releaseTree(scene);
       outline.geometry.dispose();
       outline.material.dispose();
+      roomHiFill.geometry.dispose();
+      roomHiFillMat.dispose();
+      roomHiEdges.geometry.dispose();
+      roomHiEdgeMat.dispose();
       interiorFX?.passes.forEach(pass => pass.dispose());
       interiorFX?.dispose();
-      foyerMirror.dispose();
       sky.horizon.dispose();
       daylight?.dispose();
       pmrem.dispose();
@@ -781,8 +1052,12 @@ export function SpatialViewer(props: SpatialViewerProps) {
       canvas.remove();
     };
   }, [retry]);
-  useEffect(() => { synchronize.current(); }, [props.mode,props.floor,props.roomEntry,props.paused,props.flight]);
+  useEffect(() => { synchronize.current(); }, [props.mode,props.floor,props.roomEntry,props.paused,props.floorDive,props.roomDive]);
   return <div className="spatial-viewer" ref={mount} style={{position:'absolute',inset:0,overflow:'hidden'}}>
+    <div ref={veil} aria-hidden="true" style={{position:'absolute',inset:0,pointerEvents:'none',background:'radial-gradient(circle at 50% 48%, rgba(211,206,195,0.88) 0%, rgba(188,183,172,0.96) 100%)',opacity:0,willChange:'opacity'}} />
+    {roomHint && !failure && <div role="status" aria-live="polite" style={{position:'absolute',bottom:18,left:'50%',transform:'translateX(-50%)',pointerEvents:'none',padding:'6px 14px',borderRadius:999,background:'rgba(18,22,20,0.78)',border:'1px solid rgba(226,184,84,0.42)',color:'#f5f1e6',fontSize:12.5,letterSpacing:'0.03em',backdropFilter:'blur(8px)',boxShadow:'0 8px 24px rgba(0,0,0,0.28)'}}>
+      {roomHint}
+    </div>}
     {failure && <div role="status" style={{position:'absolute',top:'18%',left:'50%',transform:'translateX(-50%)',textAlign:'center',borderRadius:12,background:'#171e20ed',color:'#fff',padding:'12px 17px'}}>
       {failure} <button onClick={() => {setFailure('');setRetry(value => value+1);}}>Retry 3D</button>
     </div>}

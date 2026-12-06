@@ -36,7 +36,7 @@ export function applyMarbleWallReflections(material: THREE.MeshPhysicalMaterial,
           vec2 cell=vec2(mod(float(i),5.),3.-floor(float(i)/5.));
           vec3 reflected=texture2D(marbleAtlas,(cell+clamp(uv,.003,.997))/vec2(5.,4.)).rgb;
           float grazing=pow(1.-clamp(dot(V,N),0.,1.),3.);
-          return mix(color,reflected, .12+.36*grazing);
+          return mix(color,reflected, .02+.05*grazing);
         }
         return color;
       }\n`+shader.fragmentShader.replace('#include <opaque_fragment>',

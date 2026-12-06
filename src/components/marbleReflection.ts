@@ -12,7 +12,7 @@ export function marbleReflection(mesh: THREE.Mesh, view: THREE.Camera) {
   }
   const footprint=new THREE.BufferGeometry();
   footprint.setAttribute('position',new THREE.Float32BufferAttribute(vertices,3));
-  const surface=reflectionSurface(footprint,view,.24);
+  const surface=reflectionSurface(footprint,view,.10);
   surface.rotation.x=-Math.PI/2;
   surface.position.y=.026;
   return surface;
@@ -93,7 +93,7 @@ export function marbleWallMirror(mesh:THREE.Mesh,camera:THREE.PerspectiveCamera)
           if(score>best) {best=score;top=index;}
         }
       });
-      const target=top===current && top!==-1 ? .27 : 0;
+      const target=top===current && top!==-1 ? .04 : 0;
       opacity=THREE.MathUtils.damp(opacity,target,16,dt);
       if(opacity<.004 && current!==top) {
         current=top;opacity=0;
@@ -105,7 +105,7 @@ export function marbleWallMirror(mesh:THREE.Mesh,camera:THREE.PerspectiveCamera)
       }
       surface.visible=current!==-1 && opacity>.001;
       surface.material.uniforms.polish.value=opacity;
-      return current!==top || (current!==-1 && Math.abs(opacity-.27)>.003);
+      return current!==top || (current!==-1 && Math.abs(opacity-.04)>.003);
     },
     dispose(){surface.dispose();planes.forEach(p=>p.geometry.dispose());}
   };

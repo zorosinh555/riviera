@@ -1,6 +1,5 @@
 import React, { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Box, Building2, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Expand, Hand, Image as Photo, Layers3, Maximize, Minimize, Mouse, Rotate3d, X } from 'lucide-react';
-import type { SelectionFlight } from './components/SpatialViewer';
 import { FLOORS } from './data/buildingData';
 import { TOUR_ROOMS } from './data/roomTourData';
 
@@ -17,7 +16,6 @@ const pad = (n:number) => String(n).padStart(2,'0');
 
 export default function App(){
   const [mode, setMode] = useState<Mode>('overview');
-  const [flight,setFlight]=useState<SelectionFlight|null>(null);
   const [floor,setFloor] = useState(18);
   const [roomId,setRoomId] = useState('foyer');
   const [roomEntry,setRoomEntry]=useState({id:'foyer'});
@@ -26,6 +24,9 @@ export default function App(){
   const [ready,setReady] = useState(false);
   const [error,setError] = useState('');
   const [full,setFull] = useState(false);
+  const [floorDive,setFloorDive] = useState<{floor:number;key:number}|null>(null);
+  const [roomDive,setRoomDive] = useState<{id:string;key:number}|null>(null);
+  const diveSeq = useRef(0);
   const opener = useRef<HTMLElement|null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const roomIndex = Math.max(0, TOUR_ROOMS.findIndex(r=>r.id===roomId));
@@ -33,21 +34,22 @@ export default function App(){
   const chapter = ['overview','tower'].includes(mode)?0:mode==='plan'?1:mode==='walk'?2:3;
   const isIntro = mode==='overview';
   const actualStill = still || Boolean(error);
-  const poster = mode==='plan'?chapters[1].img:mode==='walk'?media(room.image):mode==='roof'?chapters[3].img:chapters[0].img;
-  function openPanel(value:typeof panel){setFlight(null);opener.current=document.activeElement as HTMLElement;setPanel(value);}
+  const poster = mode==='plan'?chapters[1].img:mode==='walk'?(actualStill?room.image:media(room.image)):mode==='roof'?chapters[3].img:chapters[0].img;
+  function openPanel(value:typeof panel){opener.current=document.activeElement as HTMLElement;setPanel(value);}
   function closePanel(){setPanel(null);requestAnimationFrame(()=>opener.current?.focus());}
-  function go(next:Mode){setFlight(null);if(next!==mode || still || error)setReady(false);setStill(false);setError('');setPanel(null);setMode(next);}
-  function chooseRoom(id:string){
-    if(mode==='plan' && !actualStill && ready){setPanel(null);setFlight({kind:'room',id});return;}
-    setRoomEntry({id});setRoomId(id);if(mode!=='walk')go('walk');else setPanel(null);}
+  function go(next:Mode){setFloorDive(null);setRoomDive(null);if(next!==mode || still || error)setReady(false);setStill(false);setError('');setPanel(null);setMode(next);}
+  function arriveAtFloorPlan(n:number){setFloor(n);setFloorDive(null);setRoomDive(null);setStill(false);setError('');setPanel(null);setReady(true);setMode('plan');}
+  function arriveAtWalkRoom(id:string){setFloorDive(null);setRoomDive(null);setRoomEntry({id});setRoomId(id);setStill(false);setError('');setPanel(null);setReady(true);setMode('walk');}
+  function chooseRoom(id:string){setFloorDive(null);setRoomDive(null);setRoomEntry({id});setRoomId(id);if(mode!=='walk')go('walk');else setPanel(null);}
   function chooseFloor(n:number){
-    setFloor(n);go('tower');setFlight({kind:'floor',floor:n});
+    setFloor(n);setPanel(null);setStill(false);setError('');setRoomDive(null);
+    if(mode==='walk'){setFloorDive(null);go('plan');return;}
+    if(mode==='overview'){setReady(false);setMode('tower');}
+    setFloorDive({floor:n,key:++diveSeq.current});
   }
-  function arrive(selection:SelectionFlight){
-    if(selection!==flight) return;
-    setFlight(null);
-    if(selection.kind==='floor') setMode('plan');
-    else {setRoomEntry({id:selection.id});setRoomId(selection.id);setMode('walk');}
+  function enterResidence(){
+    if(mode==='plan'){setFloorDive(null);setRoomDive({id:roomId,key:++diveSeq.current});}
+    else go('walk');
   }
   function shiftRoom(dir:number){chooseRoom(TOUR_ROOMS[(roomIndex+dir+TOUR_ROOMS.length)%TOUR_ROOMS.length].id);}
   useEffect(()=>{const change=()=>setFull(!!document.fullscreenElement);document.addEventListener('fullscreenchange',change);return()=>document.removeEventListener('fullscreenchange',change);},[]);
@@ -64,7 +66,10 @@ export default function App(){
     };
     window.addEventListener('keydown',keyboard);return()=>window.removeEventListener('keydown',keyboard);
   },[panel]);
-  const selectChapter=(i:number)=>go((['tower','plan','walk','roof'] as const)[i]);
+  const selectChapter=(i:number)=>{
+    if(i===1 && (mode==='tower' || mode==='roof')) chooseFloor(floor);
+    else go((['tower','plan','walk','roof'] as const)[i]);
+  };
   const introScroll = useRef(0);
   const touchStart = useRef(0);
   return <main className="explorer">
@@ -77,7 +82,7 @@ export default function App(){
       onWheel={e=>{if(isIntro&&!panel&&e.deltaY>0){introScroll.current+=e.deltaY;if(introScroll.current>80){introScroll.current=0;go('tower');}}}}
       onTouchStart={e=>touchStart.current=e.touches[0].clientY} onTouchEnd={e=>{if(isIntro&&touchStart.current-e.changedTouches[0].clientY>65)go('tower');}}>
       <img className={'poster '+(mode==='plan'?'contain':'')} src={poster} alt={mode==='walk'?room.name:chapters[chapter].name} />
-      {!isIntro&&!actualStill&&<div className={'render '+(ready?'shown':'')}><Suspense fallback={null}><SpatialViewer flight={flight} onArrive={arrive} paused={!!panel} mode={mode as Exclude<Mode,'overview'>} floor={floor} roomEntry={roomEntry} initialRoom={roomId} onWalkIntoRoom={setRoomId} onFloorSelect={chooseFloor} onRoomSelect={chooseRoom} onReady={()=>setReady(true)} onError={setError}/></Suspense></div>}
+      {!isIntro&&!actualStill&&<div className={'render '+(ready?'shown':'')}><Suspense fallback={null}><SpatialViewer paused={!!panel} mode={mode as Exclude<Mode,'overview'>} floor={floor} floorDive={floorDive} roomDive={roomDive} roomEntry={roomEntry} initialRoom={roomId} onWalkIntoRoom={setRoomId} onFloorSelect={arriveAtFloorPlan} onRoomSelect={arriveAtWalkRoom} onReady={()=>setReady(true)} onError={setError}/></Suspense></div>}
       <div className="shade"/>
       {isIntro?<><div className="sceneTag"><span className="locator"/> EXTERIOR VIEW</div>
         <div className="introText"><div className="eyebrow"><i/> THE RESIDENCES</div><h1>Riviera<br/><em>Crown</em></h1>
@@ -92,8 +97,8 @@ export default function App(){
         {(mode==='plan'||mode==='walk')&&<button className="modeToggle glass" onClick={()=>{setError('');setStill(!actualStill);setReady(false);}}>{actualStill?<Box size={15}/>:<Photo size={15}/>} {actualStill?'3D view':'Reference'}</button>}
         {error&&<div className="status" role="status">3D view unavailable. Showing reference image.</div>}
         {!ready&&!actualStill&&<div className="status" role="status">Loading 3D view…</div>}
-        <div className="viewTitle"><div className="eyebrow"><i/>{mode==='walk'?room.category.toUpperCase():chapters[chapter].caption.toUpperCase()}</div><h2>{mode==='walk'?room.name:mode==='plan'?'Residence '+pad(floor):mode==='tower'?'Tower exterior':'Rooftop terrace'}</h2>
-        <div className="viewActions">{mode==='walk'?<><button className="glass" aria-label="Previous room" onClick={()=>shiftRoom(-1)}><ChevronLeft size={17}/></button><button className="glass" onClick={()=>openPanel('rooms')}>{pad(roomIndex+1)} / {TOUR_ROOMS.length}</button><button className="glass" aria-label="Next room" onClick={()=>shiftRoom(1)}><ChevronRight size={17}/></button></>:<button className="primary small" onClick={()=>mode==='tower'?openPanel('floors'):mode==='plan'?go('walk'):go('tower')}>{mode==='tower'?'Choose a floor':mode==='plan'?'Enter residence':'Back to tower'}<ArrowRight size={15}/></button>}</div></div>
+        <div key={mode==='plan'?`plan-${floor}`:mode==='walk'?`walk-${room.id}`:mode} className="viewTitle"><div className="eyebrow"><i/>{mode==='walk'?room.category.toUpperCase():chapters[chapter].caption.toUpperCase()}</div><h2>{mode==='walk'?room.name:mode==='plan'?'Residence '+pad(floor):mode==='tower'?'Tower exterior':'Rooftop terrace'}</h2>
+        <div className="viewActions">{mode==='walk'?<><button className="glass" aria-label="Previous room" onClick={()=>shiftRoom(-1)}><ChevronLeft size={17}/></button><button className="glass" onClick={()=>openPanel('rooms')}>{pad(roomIndex+1)} / {TOUR_ROOMS.length}</button><button className="glass" aria-label="Next room" onClick={()=>shiftRoom(1)}><ChevronRight size={17}/></button></>:<button className="primary small" onClick={()=>mode==='tower'?openPanel('floors'):mode==='plan'?enterResidence():go('tower')}>{mode==='tower'?'Choose a floor':mode==='plan'?'Enter residence':'Back to tower'}<ArrowRight size={15}/></button>}</div></div>
         {!actualStill&&<div className="gesture"><Hand size={15}/>{mode==='walk'?(window.matchMedia('(pointer:coarse)').matches?'Left drag to walk · Right drag to look':'WASD to walk · Click for mouse look'):'Drag to orbit · Scroll to explore'}</div>}
       </>}
     </section>
