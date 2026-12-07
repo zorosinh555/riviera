@@ -9,15 +9,20 @@ base = ROOT / "public/models"
 
 def _target_limit(name: str, im_name: str, mobile: bool) -> int:
     low = im_name.lower()
+    is_aux = any(k in low for k in ("_nor", "_rough", "_metal", "_ao", "_disp"))
     if name == "tower":
         if any(k in low for k in ("limestone", "cream_spine", "charcoal", "timber", "occupied")):
+            if is_aux:
+                return 384 if mobile else 512
             return 768 if mobile else 1024
         if any(k in low for k in ("granite", "asphalt", "lawn", "linen", "leaf")):
-            return 384 if mobile else 512
+            return 256 if mobile else (384 if is_aux else 512)
         return 192 if mobile else 256
     if any(k in low for k in ("marble", "walnut", "oak", "terrace", "travertine", "linen", "velvet", "textile", "rug", "leather")):
-        return 512 if mobile else 768
-    return 256 if mobile else 512
+        if is_aux:
+            return 256 if mobile else 384
+        return 448 if mobile else 640
+    return 192 if mobile else (256 if is_aux else 384)
 
 
 def _convert_packed_to_webp(glb_path: Path, quality: int) -> None:
@@ -140,11 +145,11 @@ def pack(name: str, mobile: bool) -> None:
         out_glb = base / (name + "-" + tier + ".glb")
         args = ["node", str(cli), "-i", str(f), "-o", str(out_glb), "-cc", "-vpf", "-vt", "16", "-km"]
         if name == "apartment":
-            args += ["-si", "0.42" if mobile else "0.80", "-kn"]
-        elif mobile:
-            args += ["-si", "0.72"]
+            args += ["-si", "0.38" if mobile else "0.72", "-kn"]
+        else:
+            args += ["-si", "0.65" if mobile else "0.86"]
         subprocess.run(args, check=True)
-        _convert_packed_to_webp(out_glb, quality=80 if mobile else 86)
+        _convert_packed_to_webp(out_glb, quality=75 if mobile else 82)
 
 
 if __name__ == "__main__":

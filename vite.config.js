@@ -30,11 +30,13 @@ export default defineConfig(({command}) => {
         for (const {source,file} of models) cpSync('public/models/'+source,'dist/models/'+file)
         for (const name of ['rooms.json','navigation.json']) cpSync('public/models/'+name,'dist/models/'+name)
         mkdirSync('dist/media',{recursive:true})
-        for (const name of readdirSync('public/media')) {
-          if (/^(chapter-\d|tower(-portrait)?|plan|\d\d_.+|marble-room-light|marble-wall-reflections)\.webp$/.test(name)
-              || name==='exterior-sky.hdr' || name==='park-horizon.jpg' || name==='park-tree.png'
-              || name==='references') {
-            cpSync('public/media/'+name,'dist/media/'+name,{recursive:true})
+        if (existsSync('public/media')) {
+          for (const name of readdirSync('public/media')) {
+            if (/^(chapter-\d|tower(-portrait)?|plan|\d\d_.+|marble-room-light|marble-wall-reflections)\.webp$/.test(name)
+                || name==='exterior-sky.hdr' || name==='park-horizon.jpg' || name==='park-tree.png'
+                || name==='references') {
+              cpSync('public/media/'+name,'dist/media/'+name,{recursive:true})
+            }
           }
         }
         if (existsSync('public/media/textures')) {

@@ -22,12 +22,14 @@ export default function App(){
   const [panel,setPanel] = useState<null|'floors'|'rooms'|'help'>(null);
   const [still,setStill] = useState(false);
   const [ready,setReady] = useState(false);
+  const [preloadViewer,setPreloadViewer] = useState(false);
   const [loadPct,setLoadPct] = useState<number|null>(null);
   const [error,setError] = useState('');
   const [full,setFull] = useState(false);
   const [floorDive,setFloorDive] = useState<{floor:number;key:number}|null>(null);
   const [roomDive,setRoomDive] = useState<{id:string;key:number}|null>(null);
   const diveSeq = useRef(0);
+  const warmed = useRef({ tower: false, apartment: false });
   const opener = useRef<HTMLElement|null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const roomIndex = Math.max(0, TOUR_ROOMS.findIndex(r=>r.id===roomId));
@@ -36,16 +38,25 @@ export default function App(){
   const isIntro = mode==='overview';
   const actualStill = still || Boolean(error);
   const poster = mode==='plan'?chapters[1].img:mode==='walk'?(actualStill?'/media/references/'+room.id+'.webp':media(room.image)):mode==='roof'?chapters[3].img:chapters[0].img;
+  const isModelWarmed = (target: Mode) => (target==='tower'||target==='roof') ? warmed.current.tower : (target==='plan'||target==='walk') ? warmed.current.apartment : false;
   function openPanel(value:typeof panel){opener.current=document.activeElement as HTMLElement;setPanel(value);}
   function closePanel(){setPanel(null);requestAnimationFrame(()=>opener.current?.focus());}
-  function go(next:Mode){setFloorDive(null);setRoomDive(null);if(next!==mode || still || error){setReady(false);setLoadPct(null);}setStill(false);setError('');setPanel(null);setMode(next);}
+  function go(next:Mode){setFloorDive(null);setRoomDive(null);if(next!==mode || still || error){const cached=isModelWarmed(next)&&!error;setReady(cached);setLoadPct(null);}setStill(false);setError('');setPanel(null);setMode(next);}
   function arriveAtFloorPlan(n:number){setFloor(n);setFloorDive(null);setRoomDive(null);setStill(false);setError('');setPanel(null);setReady(true);setMode('plan');}
   function arriveAtWalkRoom(id:string){setFloorDive(null);setRoomDive(null);setRoomEntry({id});setRoomId(id);setStill(false);setError('');setPanel(null);setReady(true);setMode('walk');}
   function chooseRoom(id:string){setFloorDive(null);setRoomDive(null);setRoomEntry({id});setRoomId(id);if(mode!=='walk')go('walk');else setPanel(null);}
   function chooseFloor(n:number){
     setFloor(n);setPanel(null);setStill(false);setError('');setRoomDive(null);
     if(mode==='walk'){setFloorDive(null);go('plan');return;}
-    if(mode==='overview'){setReady(false);setLoadPct(null);setMode('tower');}
+    if(mode==='overview'){
+      if(warmed.current.tower){
+        setReady(true);setLoadPct(null);setMode('tower');
+        setFloorDive({floor:n,key:++diveSeq.current});
+      }else{
+        setReady(warmed.current.apartment);setLoadPct(null);setFloorDive(null);setMode('plan');
+      }
+      return;
+    }
     setFloorDive({floor:n,key:++diveSeq.current});
   }
   function enterResidence(){
@@ -55,14 +66,21 @@ export default function App(){
   function shiftRoom(dir:number){chooseRoom(TOUR_ROOMS[(roomIndex+dir+TOUR_ROOMS.length)%TOUR_ROOMS.length].id);}
   useEffect(()=>{
     const mobile = matchMedia('(pointer: coarse)').matches || window.innerWidth < 800;
-    const timer = window.setTimeout(()=>{
+    const towerAsset = mobile ? __MOBILE_TOWER_URL__ : __TOWER_URL__;
+    const apartmentAsset = mobile ? __MOBILE_APARTMENT_URL__ : __APARTMENT_URL__;
+    const bootTimer = window.setTimeout(()=>{
       import('./components/SpatialViewer').catch(()=>{});
-      const towerAsset = mobile ? __MOBILE_TOWER_URL__ : __TOWER_URL__;
-      for (const url of [towerAsset, '/media/exterior-sky.hdr']) {
+      setPreloadViewer(true);
+      for (const url of [towerAsset, '/media/exterior-sky.hdr', '/media/park-tree.png']) {
+        fetch(url).catch(()=>{});
+      }
+    }, 80);
+    const aptTimer = window.setTimeout(()=>{
+      for (const url of [apartmentAsset, '/models/rooms.json', '/models/navigation.json']) {
         fetch(url, { priority: 'low' } as RequestInit).catch(()=>{});
       }
-    }, 450);
-    return ()=>window.clearTimeout(timer);
+    }, 260);
+    return ()=>{window.clearTimeout(bootTimer);window.clearTimeout(aptTimer);};
   },[]);
   useEffect(()=>{const change=()=>setFull(!!document.fullscreenElement);document.addEventListener('fullscreenchange',change);return()=>document.removeEventListener('fullscreenchange',change);},[]);
   useEffect(()=>{
@@ -97,7 +115,7 @@ export default function App(){
         {poster===chapters[0].img && <source media="(max-width: 760px)" srcSet="/media/tower-portrait.webp"/>}
         <img className={'poster '+(mode==='plan'?'contain':'')} src={poster} fetchPriority="high" alt={mode==='walk'?room.name:chapters[chapter].name}/>
       </picture>
-      {!isIntro&&!actualStill&&<div className={'render '+(ready?'shown':'')}><Suspense fallback={null}><SpatialViewer paused={!!panel} mode={mode as Exclude<Mode,'overview'>} floor={floor} floorDive={floorDive} roomDive={roomDive} roomEntry={roomEntry} initialRoom={roomId} onWalkIntoRoom={setRoomId} onFloorSelect={arriveAtFloorPlan} onRoomSelect={arriveAtWalkRoom} onProgress={setLoadPct} onReady={()=>{setLoadPct(null);setReady(true);}} onError={setError}/></Suspense></div>}
+      {(preloadViewer||!isIntro)&&!actualStill&&<div className={'render '+(isIntro?'preload':ready?'shown':'')}><Suspense fallback={null}><SpatialViewer paused={!!panel} mode={mode} floor={floor} floorDive={floorDive} roomDive={roomDive} roomEntry={roomEntry} initialRoom={roomId} onWalkIntoRoom={setRoomId} onFloorSelect={arriveAtFloorPlan} onRoomSelect={arriveAtWalkRoom} onWarm={k=>{warmed.current[k]=true;}} onProgress={setLoadPct} onReady={()=>{setLoadPct(null);setReady(true);}} onError={msg=>{if(!isIntro)setError(msg);}}/></Suspense></div>}
       <div className="shade"/>
       {isIntro?<><div className="sceneTag"><span className="locator"/> EXTERIOR VIEW</div>
         <div className="introText"><div className="eyebrow"><i/> THE RESIDENCES</div><h1>Riviera<br/><em>Crown</em></h1>

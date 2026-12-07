@@ -1,31 +1,37 @@
 import * as THREE from 'three';
 
-function loadTiledPbr(
-  loader: THREE.TextureLoader,
-  base: string,
-  repeatX: number,
-  repeatY: number,
-  onLoad: () => void,
-  withRough = true,
-) {
-  const prep = (suffix: string, srgb: boolean) => {
-    const tex = loader.load(`/media/textures/${base}_${suffix}.webp`, onLoad);
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(repeatX, repeatY);
-    tex.anisotropy = 4;
-    tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    return tex;
+function createCachedTextureLoader(loader: THREE.TextureLoader, onLoad: () => void, mobile: boolean) {
+  const baseCache = new Map<string, THREE.Texture>();
+  const getBase = (url: string, srgb: boolean) => {
+    let base = baseCache.get(url);
+    if (!base) {
+      base = loader.load(url, onLoad);
+      base.wrapS = base.wrapT = THREE.RepeatWrapping;
+      base.anisotropy = mobile ? 2 : 4;
+      base.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      baseCache.set(url, base);
+    }
+    return base;
   };
-  return withRough
-    ? {
-        map: prep('diff', true),
-        normalMap: prep('nor', false),
-        roughnessMap: prep('rough', false),
-      }
-    : {
-        map: prep('diff', true),
-        normalMap: prep('nor', false),
-      };
+  return (baseName: string, repeatX: number, repeatY: number, withRough = true) => {
+    const instance = (suffix: string, srgb: boolean) => {
+      const url = `/media/textures/${baseName}_${suffix}.webp`;
+      const root = getBase(url, srgb);
+      const tex = root.repeat.x === 1 && root.repeat.y === 1 ? root : root.clone();
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(repeatX, repeatY);
+      tex.anisotropy = mobile ? 2 : 4;
+      tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      if (tex !== root) tex.needsUpdate = true;
+      return tex;
+    };
+    const maps: { map: THREE.Texture; normalMap?: THREE.Texture; roughnessMap?: THREE.Texture } = {
+      map: instance('diff', true),
+    };
+    if (!mobile || baseName !== 'ground') maps.normalMap = instance('nor', false);
+    if (withRough && !mobile) maps.roughnessMap = instance('rough', false);
+    return maps;
+  };
 }
 
 function makeSkylineFacadeTexture(wallHex: string, frameHex: string, glassHex: string, cols: number, rows: number, mobile: boolean) {
@@ -80,9 +86,10 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   };
   const group = new THREE.Group();
   const loader = new THREE.TextureLoader();
+  const loadPbr = createCachedTextureLoader(loader, onLoad, mobile);
 
   const size = 1800;
-  const groundMaps = loadTiledPbr(loader, 'ground', 260, 260, onLoad, false);
+  const groundMaps = loadPbr('ground', 260, 260, false);
   const terrain = new THREE.Mesh(
     new THREE.PlaneGeometry(size, size),
     new THREE.MeshStandardMaterial({
@@ -96,10 +103,10 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   );
   terrain.rotation.x = -Math.PI / 2;
   terrain.position.y = -0.20;
-  terrain.receiveShadow = true;
+  terrain.receiveShadow = !mobile;
   group.add(terrain);
 
-  const pavingMaps = loadTiledPbr(loader, 'paving', 28, 22, onLoad, !mobile);
+  const pavingMaps = loadPbr('paving', 28, 22, true);
   const pavingMat = new THREE.MeshStandardMaterial({
     ...pavingMaps,
     roughness: 0.74,
@@ -111,7 +118,7 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   compoundApron.receiveShadow = !mobile;
   group.add(compoundApron);
 
-  const asphaltMaps = loadTiledPbr(loader, 'asphalt', 190, 2.2, onLoad, !mobile);
+  const asphaltMaps = loadPbr('asphalt', 190, 2.2, true);
   const roadMat = new THREE.MeshStandardMaterial({
     ...asphaltMaps,
     color: 0x73757a,
@@ -119,7 +126,7 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
     normalScale: new THREE.Vector2(0.7, 0.7),
   });
   const walkMat = new THREE.MeshStandardMaterial({
-    ...loadTiledPbr(loader, 'paving', 120, 3, onLoad, !mobile),
+    ...loadPbr('paving', 120, 3, true),
     roughness: 0.72,
     normalScale: new THREE.Vector2(0.65, 0.65),
   });
@@ -127,63 +134,78 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   const darkCurbMat = new THREE.MeshStandardMaterial({ color: 0x262628, roughness: 0.68 });
   const dashGeo = new THREE.PlaneGeometry(3.2, 0.16);
   const curbGeo = new THREE.BoxGeometry(2.0, 0.26, 0.55);
+  const sidewalkGeo = new THREE.PlaneGeometry(size, 15.5);
+  const roadGeo = new THREE.PlaneGeometry(size, 11.7);
 
   const streets = [41.65, -92, 138];
+  const dashPositions: [number, number, number][] = [];
+  const lightCurbs: [number, number, number][] = [];
+  const darkCurbs: [number, number, number][] = [];
+
   for (const z of streets) {
-    const sidewalk = new THREE.Mesh(new THREE.PlaneGeometry(size, 15.5), walkMat);
+    const sidewalk = new THREE.Mesh(sidewalkGeo, walkMat);
     sidewalk.rotation.x = -Math.PI / 2;
     sidewalk.position.set(0, -0.182, z);
-    sidewalk.receiveShadow = true;
+    sidewalk.receiveShadow = !mobile;
     group.add(sidewalk);
 
-    const road = new THREE.Mesh(new THREE.PlaneGeometry(size, 11.7), roadMat);
+    const road = new THREE.Mesh(roadGeo, roadMat);
     road.rotation.x = -Math.PI / 2;
     road.position.set(0, -0.168, z);
-    road.receiveShadow = true;
+    road.receiveShadow = !mobile;
     group.add(road);
 
     for (let x = -440; x < 440; x += 7) {
-      for (const lz of [z - 2.7, z + 3.0]) {
-        const dash = new THREE.Mesh(dashGeo, dashMat);
-        dash.rotation.x = -Math.PI / 2;
-        dash.position.set(x, -0.16, lz);
-        group.add(dash);
-      }
+      dashPositions.push([x, -0.16, z - 2.7], [x, -0.16, z + 3.0]);
     }
     if (Math.abs(z - 41.65) < 1) {
       for (let x = -440; x < 440; x += 2) {
         if (Math.abs(x) < 51) continue;
-        const cMat = (Math.floor(x / 2) & 1) === 0 ? dashMat : darkCurbMat;
-        const c1 = new THREE.Mesh(curbGeo, cMat);
-        c1.position.set(x + 1, -0.05, 35.9);
-        c1.receiveShadow = true;
-        group.add(c1);
-        const c2 = new THREE.Mesh(curbGeo, cMat);
-        c2.position.set(x + 1, -0.08, 41.65);
-        c2.receiveShadow = true;
-        group.add(c2);
+        const target = (Math.floor(x / 2) & 1) === 0 ? lightCurbs : darkCurbs;
+        target.push([x + 1, -0.05, 35.9], [x + 1, -0.08, 41.65]);
       }
     }
   }
 
+  const dummy = new THREE.Object3D();
+  const buildInstanced = (geo: THREE.BufferGeometry, mat: THREE.Material, pts: [number, number, number][], rx = 0, shadows = false) => {
+    if (!pts.length) return;
+    const inst = new THREE.InstancedMesh(geo, mat, pts.length);
+    inst.receiveShadow = shadows;
+    dummy.rotation.set(rx, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    for (let i = 0; i < pts.length; i++) {
+      dummy.position.set(pts[i][0], pts[i][1], pts[i][2]);
+      dummy.updateMatrix();
+      inst.setMatrixAt(i, dummy.matrix);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    group.add(inst);
+  };
+  buildInstanced(dashGeo, dashMat, dashPositions, -Math.PI / 2, false);
+  buildInstanced(curbGeo, dashMat, lightCurbs, 0, !mobile);
+  buildInstanced(curbGeo, darkCurbMat, darkCurbs, 0, !mobile);
+
   const crossAsphalt = new THREE.MeshStandardMaterial({
-    ...loadTiledPbr(loader, 'asphalt', 1.6, 110, onLoad, !mobile),
+    ...loadPbr('asphalt', 1.6, 110, true),
     color: 0xbcbcbd,
     roughness: 0.76,
     normalScale: new THREE.Vector2(0.7, 0.7),
   });
   const crossWalk = new THREE.MeshStandardMaterial({
-    ...loadTiledPbr(loader, 'paving', 2, 120, onLoad, !mobile),
+    ...loadPbr('paving', 2, 120, true),
     roughness: 0.72,
   });
+  const crossSwGeo = new THREE.PlaneGeometry(8.5, size);
+  const crossRdGeo = new THREE.PlaneGeometry(6.2, size);
   for (const x of [-110, 110]) {
-    const sw = new THREE.Mesh(new THREE.PlaneGeometry(8.5, size), crossWalk);
+    const sw = new THREE.Mesh(crossSwGeo, crossWalk);
     sw.rotation.x = -Math.PI / 2;
     sw.position.set(x, -0.184, 0);
     sw.receiveShadow = !mobile;
     group.add(sw);
 
-    const rd = new THREE.Mesh(new THREE.PlaneGeometry(6.2, size), crossAsphalt);
+    const rd = new THREE.Mesh(crossRdGeo, crossAsphalt);
     rd.rotation.x = -Math.PI / 2;
     rd.position.set(x, -0.17, 0);
     rd.receiveShadow = !mobile;
@@ -194,13 +216,16 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   const texWhiteGrid = makeSkylineFacadeTexture('#ece9e2', '#dad5cc', '#6d94aa', 10, 22, mobile);
   const texTerraGrid = makeSkylineFacadeTexture('#c87645', '#a95b31', '#49687a', 8, 15, mobile);
   const texStoneGrid = makeSkylineFacadeTexture('#b7bcc2', '#8f969e', '#517184', 9, 14, mobile);
-  const skylineNormal = loader.load('/media/textures/facade_nor.webp', onLoad);
-  skylineNormal.wrapS = skylineNormal.wrapT = THREE.RepeatWrapping;
-  skylineNormal.repeat.set(4, 10);
+  let skylineNormal: THREE.Texture | null = null;
+  if (!mobile) {
+    skylineNormal = loader.load('/media/textures/facade_nor.webp', onLoad);
+    skylineNormal.wrapS = skylineNormal.wrapT = THREE.RepeatWrapping;
+    skylineNormal.repeat.set(4, 10);
+  }
   const skylineMats = [
-    new THREE.MeshStandardMaterial({ map: texWhiteGrid, normalMap: skylineNormal, normalScale: new THREE.Vector2(0.45, 0.45), roughness: 0.34, metalness: 0.18 }),
-    new THREE.MeshStandardMaterial({ map: texTerraGrid, normalMap: skylineNormal, normalScale: new THREE.Vector2(0.55, 0.55), roughness: 0.44, metalness: 0.12 }),
-    new THREE.MeshStandardMaterial({ map: texStoneGrid, normalMap: skylineNormal, normalScale: new THREE.Vector2(0.50, 0.50), roughness: 0.38, metalness: 0.20 }),
+    new THREE.MeshStandardMaterial({ map: texWhiteGrid, ...(skylineNormal ? { normalMap: skylineNormal, normalScale: new THREE.Vector2(0.45, 0.45) } : {}), roughness: 0.34, metalness: 0.18 }),
+    new THREE.MeshStandardMaterial({ map: texTerraGrid, ...(skylineNormal ? { normalMap: skylineNormal, normalScale: new THREE.Vector2(0.55, 0.55) } : {}), roughness: 0.44, metalness: 0.12 }),
+    new THREE.MeshStandardMaterial({ map: texStoneGrid, ...(skylineNormal ? { normalMap: skylineNormal, normalScale: new THREE.Vector2(0.50, 0.50) } : {}), roughness: 0.38, metalness: 0.20 }),
   ];
   const crownCapMat = new THREE.MeshStandardMaterial({ color: 0xd8d3c9, roughness: 0.55 });
   const skyline: [number, number, number, number, number, number][] = [
@@ -225,7 +250,7 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   }
 
   // Dense lush golden-green botanical canopy across flanks, rear, and outer foreground; keep hero camera corridor open.
-  const treeBudget = mobile ? 1600 : 4200;
+  const treeBudget = mobile ? 1150 : 2850;
   const planesPerTree = mobile ? 2 : 3;
   const trees: { x: number; z: number; h: number }[] = [];
   for (let i = 0; i < treeBudget; i++) {
@@ -239,7 +264,7 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
     if (streets.some(line => Math.abs(z - line) < 10.0) || [-110, 110].some(line => Math.abs(x - line) < 7.0)) continue;
     if (skyline.some(([bx, bz, bw, , bd]) => Math.abs(x - bx) < bw * 0.72 && Math.abs(z - bz) < bd * 0.72)) continue;
     const isForeground = z > 50 && Math.abs(x) < 66;
-    const baseH = mobile ? 8.5 + random() * 11.0 : 7.4 + random() * 10.5;
+    const baseH = mobile ? 8.8 + random() * 11.2 : 7.8 + random() * 11.0;
     trees.push({ x, z, h: isForeground ? 2.4 + random() * 1.8 : baseH });
   }
 
@@ -261,7 +286,7 @@ export function makeLandscape(onLoad: () => void, mobile = false) {
   const color = new THREE.Color();
   for (const [i, { x, z, h }] of trees.entries()) {
     const rotation = random() * Math.PI;
-    const width = h * ((mobile ? 1.25 : 1.08) + random() * 0.34);
+    const width = h * ((mobile ? 1.32 : 1.18) + random() * 0.34);
     const warm = 0.78 + random() * 0.30;
     color.setRGB(warm * 0.90, warm * 1.00, warm * 0.56);
     for (let side = 0; side < planesPerTree; side++) {
