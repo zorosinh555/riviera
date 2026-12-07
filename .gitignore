@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.vercel/
+__pycache__/
+*.pyc
+.DS_Store
+models/*.blend
+*.blend1
+*.blend2
+public/media/textures/*.jpg
+
